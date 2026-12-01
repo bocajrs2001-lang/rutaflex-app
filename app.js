@@ -1,4 +1,16 @@
 const CONFIG_RUTAFLEX = { whatsapp:"5491135933984", alias:"RUTAFLEX.MP", linkSemanal:"https://mpago.la/2DjaHdB", linkMensual:"https://mpago.la/2aNpJ1B" };
+function getFingerprint(){
+  try{
+    let fp = localStorage.getItem('rutaflex_fp');
+    if(!fp){
+      fp = 'fp_' + Math.random().toString(36).slice(2) + Date.now().toString(36) + Math.random().toString(36).slice(2);
+      localStorage.setItem('rutaflex_fp', fp);
+    }
+    return fp + '|' + (navigator.userAgent||'') + '|' + screen.width + 'x' + screen.height + '|' + (navigator.language||'') + '|' + (navigator.hardwareConcurrency||'');
+  }catch{
+    return 'fp_' + Math.random().toString(36).slice(2);
+  }
+}
 let destinos=[], destinosDetectados=[], estaVencido=false, camaraStream=null, mapaLeaflet=null;
 let ubicacionActual = null;
 let rutaOptimizada = [];
