@@ -18,22 +18,15 @@ let tramoActual = 0;
 let duplicadosDetectados = [];
 let direccionesInvalidas = new Set();
 let abriendoReciente = false;
-// NUEVO - SUSCRIPCION / 7 DIAS GRATIS
 let diasRestantes = 0;
 let esPruebaGratis = false;
 let nombreUsuarioActual = "";
 let fechaVencimientoActual = null;
-// NUEVO - REFERIDOS (SOLO PARA USUARIOS, NO PARA EL DUEÑO)
-// 5% por amigo que paga, tope 30% por usuario, solo primeros 500 referidos del sistema
 let miCodigoReferido = "";
 let miDescuentoReferido = 0;
 let misReferidosQuePagaron = 0;
 let codigoReferidoInvitacion = "";
 let referidosRestantesSistema = 500;
-
-// ============================================================
-// NIVEL 1 PRO - REPORTE DE ERRORES CRITICOS (SOLO SISTEMA)
-// ============================================================
 let erroresCriticos = [];
 let ultimoEnvioError = {};
 function esErrorDeUsuario(detalle = '') {
@@ -73,8 +66,6 @@ window.addEventListener('unhandledrejection', (e) => {
   if (msg.includes('Failed to fetch') || msg.includes('NetworkError')) reportarErrorCritico('API_O_FETCH_CAIDO', msg);
   else reportarErrorCritico('PROMISE_RECHAZADA', msg);
 });
-
-// ============ UTILIDADES ============
 window.togglePass=(id,icon)=>{
   const i=document.getElementById(id);
   if(!i)return;
@@ -106,8 +97,6 @@ function mostrarTab(tab, pushState = true) {
   if(tab === 'historial') mostrarNotificacion("🚧 Sección en desarrollo", "info");
 }
 window.addEventListener('popstate', (e) => { if (e.state && e.state.tab) mostrarTab(e.state.tab, false); else mostrarTab('home', false); });
-
-// ============ REFERIDOS - CAPTURAR ?ref= Y MOSTRAR MI CODIGO ============
 function capturarCodigoReferidoDeURL(){
   try{
     const params = new URLSearchParams(window.location.search);
@@ -161,8 +150,6 @@ document.getElementById('btnCopiarCodigoReferido')?.addEventListener('click', ()
   if(!miCodigoReferido) return mostrarNotificacion("⚠️ Todavía no tenés código", "error");
   navigator.clipboard.writeText(miCodigoReferido).then(()=> mostrarNotificacion("✅ Código copiado: "+miCodigoReferido, "exito"));
 });
-
-// ============ SUSCRIPCION - 7 DIAS GRATIS + CAMPANITA ============
 function formatearFechaVence(fecha){
   try{ const d=new Date(fecha); return d.toLocaleDateString('es-AR',{day:'numeric',month:'long',year:'numeric'}); }catch{ return ''; }
 }
@@ -224,12 +211,8 @@ document.getElementById('btnNotificaciones')?.addEventListener('click', () => {
   document.getElementById('modalNoti')?.classList.remove('hidden');
   document.getElementById('puntoNoti')?.classList.add('hidden');
 });
-
-// ============ CACHE ============
 function getCacheCoords(){ try { return JSON.parse(localStorage.getItem('rutaflex_coords_cache') || '{}'); } catch { return {}; } }
 function setCacheCoords(direccion, coords){ try { const c = getCacheCoords(); c[normalizarDireccion(direccion)] = coords; localStorage.setItem('rutaflex_coords_cache', JSON.stringify(c)); } catch {} }
-
-// ============ GPS ============
 async function obtenerUbicacionActual() {
   if (ubicacionActual && (Date.now() - ubicacionActual.timestamp < 300000)) return ubicacionActual.coords;
   return new Promise((resolve) => {
@@ -241,8 +224,6 @@ async function obtenerUbicacionActual() {
     );
   });
 }
-
-// ============ MOTOR DIRECCIONES - CORREGIDO ============
 function limpiarTextoSucio(t) {
   return t.replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/gu, '').replace(/\b(hola|buen dia|buenas|che|capo|dale|gracias|mañana|hoy|como estas|favor|por favor|ok|listo|avisame|envio|entrega|reparto|turno|pedido|factura|urgente|importante|recordar)\b/gi, '').replace(/\b\d{2,4}[- ]?\d{3,4}[- ]?\d{4}\b/g, '').replace(/\b11[- ]?\d{4}[- ]?\d{4}\b/g, '').replace(/\$\s?\d+([.,]\d+)?/g, '').replace(/\s{2,}/g, ' ').trim();
 }
@@ -304,8 +285,6 @@ function generarVariantesDireccion(direccionOriginal){
   push(sinComa + ", CABA, Buenos Aires, Argentina");
   return variantes;
 }
-
-// ============ OCR ============
 function preprocesarImagen(img) {
   return new Promise((resolve) => {
     const canvas = document.createElement('canvas'); const ctx = canvas.getContext('2d'); const maxDim = 1600; let w = img.width, h = img.height;
@@ -339,8 +318,6 @@ async function procesarPDF(file) {
     if (texto.trim().length < 5) throw new Error('PDF sin texto seleccionable'); return texto;
   } catch(e) { if (!esErrorDeUsuario(e.message)) reportarErrorCritico('PDF_FALLO', e.message); throw e; }
 }
-
-// ============ RUTAFLEX V2 ============
 function distanciaKm(a, b) {
   const R = 6371; const dLat = (b.lat - a.lat) * Math.PI / 180; const dLon = (b.lon - a.lon) * Math.PI / 180;
   const x = Math.sin(dLat/2)**2 + Math.cos(a.lat*Math.PI/180) * Math.cos(b.lat*Math.PI/180) * Math.sin(dLon/2)**2;
@@ -694,12 +671,20 @@ document.getElementById('btnRegistroSubmit')?.addEventListener('click', async ()
   if (!nombre || !email || !password) { if (msg) { msg.innerText = "Completá nombre, email y contraseña"; msg.className = "relative text-center text-sm mt-3 font-bold text-red-400 min-h-[20px]"; } return; }
   if (msg) { msg.innerText = "Creando cuenta..."; msg.className = "relative text-center text-sm mt-3 font-bold text-[#00E5FF] min-h-[20px]"; }
   try {
-    const r = await fetch('/api/registro', { method:'POST', headers:{'Content-Type':'application/json'}, credentials:'include', body: JSON.stringify({nombre, email, password, codigoReferido}) });
+    const r = await fetch('/api/registro', { method:'POST', headers:{'Content-Type':'application/json'}, credentials:'include', body: JSON.stringify({nombre, email, password, codigoReferido, fingerprint: getFingerprint()}) });
     const d = await r.json().catch(()=>({}));
     if (r.ok && d.ok) {
       localStorage.setItem('rutaflex_email', email);
       try{ localStorage.setItem('rutaflex_fecha_registro', Date.now().toString()); }catch{}
-      if (msg) { msg.innerText = "✅ Cuenta creada - ¡Tenés 7 días gratis!"; msg.className = "relative text-center text-sm mt-3 font-bold text-green-400 min-h-[20px]"; }
+      if (msg) { 
+        if(d.trialGratis === false){
+          msg.innerText = "⚠️ Este dispositivo ya usó su prueba gratis. Tenés que pagar para usar RutaFlex.";
+          msg.className = "relative text-center text-sm mt-3 font-bold text-yellow-400 min-h-[20px]";
+        } else {
+          msg.innerText = "✅ Cuenta creada - ¡Tenés 7 días gratis!";
+          msg.className = "relative text-center text-sm mt-3 font-bold text-green-400 min-h-[20px]";
+        }
+      }
       if(d.usuario?.codigoReferido){ miCodigoReferido = d.usuario.codigoReferido; try{ localStorage.setItem('rutaflex_mi_codigo', miCodigoReferido); }catch{} }
       if(d.usuario?.descuentoReferido != null) miDescuentoReferido = d.usuario.descuentoReferido;
       if(d.usuario?.referidosQuePagaron != null) misReferidosQuePagaron = d.usuario.referidosQuePagaron;
@@ -805,7 +790,6 @@ window.addEventListener('load', async () => {
   catch(err) { if (err.message && err.message.includes('fetch')) reportarErrorCritico('API_YO_CAIDO', err.message); console.error('Error al verificar sesión:', err); }
   try { const g = localStorage.getItem('rutaflex_ruta'); if (g) { const data = JSON.parse(g); if (data.ordenadas && Date.now() - data.fecha < 12*60*60*1000) { rutaOptimizada = quitarDuplicadosDeLista(data.ordenadas); tramoActual = data.tramo || 0; if (tramoActual > 0 && tramoActual < Math.ceil(rutaOptimizada.length/9)) { setTimeout(() => mostrarPantallaTramos(data.gps), 800); } } } } catch(e) { reportarErrorCritico('RECIENTE_CORRUPTO', e.message); }
 });
-// ============ ACTUALIZACION AL TOQUE - AVISO NUEVA VERSION ============
 if ('serviceWorker' in navigator) {
   window.addEventListener('load', () => {
     navigator.serviceWorker.register('/service-worker.js', {scope: '/'}).catch(() => {});
