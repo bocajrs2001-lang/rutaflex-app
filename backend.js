@@ -4,6 +4,7 @@ const cors = require('cors');
 const session = require('express-session');
 const path = require('path');
 const mongoose = require('mongoose');
+const crypto = require('crypto');
 const { Resend } = require('resend');
 const { MercadoPagoConfig, Preference } = require('mercadopago');
 
@@ -32,7 +33,6 @@ app.use(cors({
 }));
 app.use(express.json());
 
-// ✅ PWA - RUTAS EXPLICITAS PARA QUE RENDER NO FALLE
 app.get('/manifest.json', (req, res) => {
   res.setHeader('Content-Type', 'application/manifest+json');
   res.setHeader('Cache-Control', 'no-cache');
@@ -58,7 +58,7 @@ app.get('/favicon.ico', (req, res) => {
 });
 
 app.use(session({ 
-  secret: 'rutaflex_secret_super_seguro_2026', 
+  secret: process.env.SESSION_SECRET || 'rutaflex_secret_super_seguro_2026', 
   resave: false, 
   saveUninitialized: false, 
   cookie: { maxAge: 7 * 24 * 60 * 60 * 1000, sameSite: 'lax', secure: false } 
@@ -78,8 +78,22 @@ function suscripcionVigente(req, res, next) {
 }
 
 // ============================================================
-// REFERIDOS - 5% POR AMIGO QUE PAGA, TOPE 30%, TOPE 500 SISTEMA
+// ANTI-TRAMPA TRIAL
 // ============================================================
+function normalizarEmailBackend(email){
+  let e = String(email||'').trim().toLowerCase();
+  const partes = e.split('@');
+  if(partes.length !== 2) return e;
+  let [usuario, dominio] = partes;
+  if(dominio === 'gmail.com' || dominio === 'googlemail.com'){
+    dominio = 'gmail.com';
+    usuario = usuario.split('+')[0].replace(/\./g,'');
+  } else {
+    usuario = usuario.split('+')[0];
+  }
+  return `${usuario}@${dominio}`;
+}
+
 const TOPE_DESCUENTO_REFERIDO = 30;
 const TOPE_REFERIDOS_SISTEMA = 500;
 const PORCENTAJE_POR_REFERIDO = 5;
@@ -87,30 +101,18 @@ const PORCENTAJE_POR_REFERIDO = 5;
 async function aplicarRecompensaReferido(userIdPagador) {
   try {
     if (!userIdPagador) return { ok: false };
-    // ¿Quién invitó a este que pagó?
     const referidoPor = await obtenerReferidoPor(userIdPagador);
     if (!referidoPor) return { ok: false, motivo: 'sin referidor' };
-
-    // ¿Ya se le dio premio por este pagador? Para no duplicar si paga 2 veces
-    // Lo controlamos en database.js con referidosPremiados
     const yaPremiado = await obtenerDatosReferido(userIdPagador).then(d => d && d.premioReferidoEntregado).catch(()=>false);
     if (yaPremiado) return { ok: false, motivo: 'ya premiado' };
-
-    // Tope 500 en todo el sistema
     const totalSistema = await contarReferidosTotales();
     if (totalSistema >= TOPE_REFERIDOS_SISTEMA) {
       console.log('⛔ Referidos: tope 500 alcanzado, no se suma más');
       return { ok: false, motivo: 'tope 500' };
     }
-
-    // Buscar al que invitó por su código
     const invitador = await buscarUsuarioPorCodigoReferido(referidoPor);
     if (!invitador) return { ok: false, motivo: 'invitador no existe' };
-
-    // No auto-referido
     if (String(invitador.id || invitador._id) === String(userIdPagador)) return { ok: false, motivo: 'auto-referido' };
-
-    // Sumar 5% con tope 30%
     const resultado = await sumarDescuentoReferido(invitador.id || invitador._id, PORCENTAJE_POR_REFERIDO, TOPE_DESCUENTO_REFERIDO, userIdPagador);
     console.log(`🎁 Referido: ${invitador.email} +${PORCENTAJE_POR_REFERIDO}% por ${userIdPagador} - Total ahora: ${resultado?.descuentoReferido}%`);
     return { ok: true, ...resultado };
@@ -120,10 +122,6 @@ async function aplicarRecompensaReferido(userIdPagador) {
   }
 }
 
-// ============================================================
-// FIX RUTAFLEX - ANTI-DUPLICADOS + CORRECCIÓN AUTOMÁTICA
-// Misma lógica que en app.js para que frontend y backend coincidan
-// ============================================================
 function normalizarDireccionBackend(d) {
   let s = (d||'').toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g,"").replace(/[.,#\-]/g," ").replace(/\s+/g," ").trim();
   s = s.replace(/^(palermo|belgrano|nunez|caballito|recoleta|la boca|centro|san telmo|villa crespo|almagro|flores|barracas|san nicolas|retiro)\s+/g, "");
@@ -232,7 +230,6 @@ app.post('/api/crear-preferencia-pago', usuarioLogueado, async (req, res) => {
     let precio, titulo, diasExtra;
     if (plan === 'mensual') { precio = 14990; titulo = 'RUTAFLEX - Plan Mensual'; diasExtra = 30; } 
     else { precio = 4990; titulo = 'RUTAFLEX - Plan Semanal'; diasExtra = 7; }
-    // NUEVO - Aplicar descuento de referidos si tiene
     const datosRef = await obtenerDatosReferido(req.session.userId).catch(()=>null);
     const descuento = Math.min(datosRef?.descuentoReferido || 0, 30);
     if (descuento > 0) {
@@ -264,7 +261,6 @@ app.post('/api/verificar-pago-directo', usuarioLogueado, async (req, res) => {
         const itemTitle = pagoAprobado.additional_info?.items?.[0]?.title || '';
         const diasExtra = itemTitle.includes('Mensual') ? 30 : 7;
         await actualizarVencimiento(userId, diasExtra);
-        // NUEVO - Si este usuario fue invitado, premiar al invitador
         await aplicarRecompensaReferido(userId);
         req.session.user.fecha_vencimiento = new Date(Date.now() + diasExtra * 24 * 60 * 60 * 1000);
         return res.json({ ok: true, activado: true, dias: diasExtra });
@@ -282,7 +278,6 @@ app.post('/api/webhook-mp', async (req, res) => {
       if (mpPayment.status === 'approved' && mpPayment.external_reference) {
         const itemTitle = mpPayment.additional_info?.items?.[0]?.title || '';
         await actualizarVencimiento(mpPayment.external_reference, itemTitle.includes('Mensual') ? 30 : 7);
-        // NUEVO - Premiar al que invitó a este que pagó
         await aplicarRecompensaReferido(mpPayment.external_reference);
       }
     } catch (err) { console.error('❌ ERROR EN WEBHOOK:', err.message); }
@@ -328,21 +323,36 @@ app.post('/api/cambiar-contrasena-final', async (req, res) => {
   res.json({ ok: true, mensaje: 'Contraseña actualizada' });
 });
 
+// REGISTRO ANTI-TRAMPA - DEFINITIVO
 app.post('/api/registro', async (req, res) => {
   try {
-    const { nombre, email, password, codigoReferido } = req.body;
+    const { nombre, email, password, codigoReferido, fingerprint } = req.body;
     if (!password || password.length < 8 || !/[A-Z]/.test(password) || !/[0-9]/.test(password) || !/[!@#$%^&*]/.test(password)) {
       return res.status(400).json({ error: 'Contraseña insegura' });
     }
-    // NUEVO - Validar que el código de referido exista, si no existe se ignora y se crea igual
+    if (!email || !email.includes('@')) {
+      return res.status(400).json({ error: 'Email inválido' });
+    }
+    const emailLimpio = normalizarEmailBackend(email);
+    const ip = req.headers['x-forwarded-for']?.split(',')[0] || req.ip || '';
+    const ua = req.headers['user-agent'] || '';
+    const fpFinal = fingerprint ? crypto.createHash('sha256').update(String(fingerprint)+'|'+ua+'|'+ip).digest('hex').slice(0,40) : null;
+
     let codigoValido = null;
     if (codigoReferido) {
       const invitador = await buscarUsuarioPorCodigoReferido(String(codigoReferido).trim().toUpperCase()).catch(()=>null);
       if (invitador) codigoValido = String(codigoReferido).trim().toUpperCase();
     }
-    const usuario = await registrarUsuario(nombre, email, password, codigoValido);
+
+    const usuario = await registrarUsuario(nombre, emailLimpio, password, codigoValido, { fingerprint: fpFinal });
+
     req.session.userId = usuario.id; req.session.nombre = usuario.nombre; req.session.user = usuario;
-    res.json({ ok: true, usuario });
+    res.json({ 
+      ok: true, 
+      usuario, 
+      trialGratis: usuario.trialGratis,
+      mensaje: usuario.trialGratis ? 'Cuenta creada con 7 días gratis' : 'Este dispositivo ya usó su prueba gratuita. Elegí un plan para seguir.'
+    });
   } catch (err) { res.status(400).json({ error: err.message }); }
 });
 
@@ -357,7 +367,6 @@ app.post('/api/login', async (req, res) => {
 
 app.get('/api/yo', async (req, res) => {
   if (req.session && req.session.user) {
-    // NUEVO - Devolver datos de referidos para Perfil y campanita
     let datosRef = null;
     try { datosRef = await obtenerDatosReferido(req.session.userId); } catch {}
     const totalSistema = await contarReferidosTotales().catch(()=>0);
@@ -385,7 +394,6 @@ app.post('/api/validar-promo', usuarioLogueado, (req, res) => {
   res.status(400).json({ valido: false, mensaje: 'Código inválido.' });
 });
 
-// FIX: POST individual ahora también anti-duplicado y auto-corrige
 app.post('/api/destinos', usuarioLogueado, suscripcionVigente, async (req, res) => {
   try {
     if (!req.body.direccion) return res.status(400).json({ error: 'Falta dirección' });
@@ -397,8 +405,6 @@ app.post('/api/destinos', usuarioLogueado, suscripcionVigente, async (req, res) 
   } catch (err) { res.status(500).json({ error: 'Error al guardar' }); }
 });
 
-// NUEVO: Reemplazar toda la ruta de una vez - borra viejas, guarda nuevas limpias sin duplicados
-// Esto es lo que usa ahora app.js, así nunca se acumulan 50+50+50
 app.post('/api/destinos/reemplazar', usuarioLogueado, suscripcionVigente, async (req, res) => {
   try {
     const lista = req.body.direcciones || req.body.destinos || [];
@@ -416,7 +422,6 @@ app.post('/api/destinos/reemplazar', usuarioLogueado, suscripcionVigente, async 
 app.get('/api/destinos', usuarioLogueado, suscripcionVigente, async (req, res) => {
   try { 
     const lista = await obtenerDestinosDeUsuario(req.session.userId);
-    // Seguridad: devolver sin duplicados aunque en DB haya viejos triplicados
     const vistos = new Set(); const sinDup = [];
     (lista||[]).forEach(d=>{
       const k = claveDuplicadoBackend(d.direccion || d.texto || '');
