@@ -18,7 +18,8 @@ function normalizarEmail(email){
 const userSchema = new mongoose.Schema({
   nombre: { type: String, required: true },
   email: { type: String, required: true, unique: true },
-  emailLimpio: { type: String, index: true },
+  emailLimpio: { type: String, unique: true, sparse: true, index: true },
+  password: { type: String, required: true },
   fingerprint: { type: String, index: true },
   yaUsoTrial: { type: Boolean, default: false },
   fecha_registro: { type: Date, default: Date.now },
@@ -32,109 +33,97 @@ const userSchema = new mongoose.Schema({
 });
 
 const trialUsadoSchema = new mongoose.Schema({
-  emailLimpio: { type: String, index: true },
-  fingerprint: { type: String, index: true },
+  emailLimpio: { type: String, unique: true, sparse: true, index: true },
+  fingerprint: { type: String, unique: true, sparse: true, index: true },
   userId: { type: String },
   fecha: { type: Date, default: Date.now }
 });
 const TrialUsado = mongoose.models.TrialUsado || mongoose.model('TrialUsado', trialUsadoSchema);
-const User = mongoose.model('User', userSchema);
+const User = mongoose.models.User || mongoose.model('User', userSchema);
 
 const destinoSchema = new mongoose.Schema({
-  userId: { type: String, required: true },
+  userId: { type: String, required: true, index: true },
   direccion: { type: String, required: true },
   distancia: { type: String, default: '0.0' },
   tiempo: { type: Number, default: 0 },
   completado: { type: Boolean, default: false },
   fecha_creacion: { type: Date, default: Date.now }
 });
-const Destino = mongoose.model('Destino', destinoSchema);
+const Destino = mongoose.models.Destino || mongoose.model('Destino', destinoSchema);
 
 function generarCodigoReferido(nombre, email) {
   const base = (nombre || email || 'USER').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6) || 'USER';
-  const num = Math.floor(1000 + Math.random() * 9000);
-  return base + num;
+  return base + Math.floor(1000 + Math.random() * 9000);
 }
 async function generarCodigoUnico(nombre, email) {
   for (let i = 0; i < 10; i++) {
     const codigo = generarCodigoReferido(nombre, email);
-    const existe = await User.findOne({ codigoReferido: codigo });
-    if (!existe) return codigo;
+    if (!await User.findOne({ codigoReferido: codigo })) return codigo;
   }
   return (nombre || 'USER').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 4) + Date.now().toString().slice(-4);
 }
 async function asegurarCodigoReferido(user) {
-  if (!user) return user;
-  if (!user.codigoReferido) {
+  if (user && !user.codigoReferido) {
     user.codigoReferido = await generarCodigoUnico(user.nombre, user.email);
     await user.save().catch(()=>{});
   }
   return user;
 }
 async function yaUsoTrialAntes(emailLimpio, fingerprint){
-  if(!emailLimpio && !fingerprint) return false;
   const cond = [];
   if(emailLimpio) cond.push({ emailLimpio });
   if(fingerprint) cond.push({ fingerprint });
-  const enTrial = await TrialUsado.findOne({ $or: cond });
-  if(enTrial) return true;
-  const enUser = await User.findOne({ $or: cond, yaUsoTrial: true });
-  if(enUser) return true;
-  const mismoEmail = await User.findOne({ emailLimpio });
-  if(mismoEmail) return true;
+  if(!cond.length) return true;
+  if(await TrialUsado.findOne({ $or: cond })) return true;
+  if(await User.findOne({ $or: cond, yaUsoTrial: true })) return true;
   return false;
 }
 async function registrarUsuario(nombre, email, password, codigoReferidoInvitacion = null, opciones = {}) {
   const emailLimpio = normalizarEmail(email);
   const fingerprint = opciones.fingerprint || null;
-  const existe = await User.findOne({ $or: [{ email }, { email: emailLimpio }, { emailLimpio }] });
+  if (!fingerprint) throw new Error('No pudimos identificar el dispositivo. Intentá de nuevo.');
+  const existe = await User.findOne({ $or: [{ email: emailLimpio }, { emailLimpio }] });
   if (existe) throw new Error('Email ya registrado');
-  let yaTuvo = opciones.yaTuvoTrial;
-  if (yaTuvo === undefined) {
-    yaTuvo = await yaUsoTrialAntes(emailLimpio, fingerprint);
-  }
-  const passHash = await bcrypt.hash(password, 10);
-  let fechaVenc;
-  if (yaTuvo) {
-    fechaVenc = new Date();
-  } else {
-    fechaVenc = new Date();
-    fechaVenc.setDate(fechaVenc.getDate() + 7);
-  }
-  const miCodigo = await generarCodigoUnico(nombre, email);
+
+  const yaTuvo = await yaUsoTrialAntes(emailLimpio, fingerprint);
+  const fechaVenc = new Date();
+  if (!yaTuvo) fechaVenc.setDate(fechaVenc.getDate() + 7);
+
+  const miCodigo = await generarCodigoUnico(nombre, emailLimpio);
   let referidoPor = null;
   if (codigoReferidoInvitacion) {
     const limpio = String(codigoReferidoInvitacion).trim().toUpperCase();
-    if (limpio && limpio !== miCodigo) {
-      const invitador = await User.findOne({ codigoReferido: limpio });
-      if (invitador) referidoPor = limpio;
-    }
+    if (limpio && limpio !== miCodigo && await User.findOne({ codigoReferido: limpio })) referidoPor = limpio;
   }
-  const u = new User({ 
+
+  const u = new User({
     nombre, email: emailLimpio, emailLimpio, fingerprint, yaUsoTrial: true,
-    password: passHash, cuenta_activa: 1, fecha_vencimiento: fechaVenc,
-    codigoReferido: miCodigo, referidoPor, descuentoReferido: 0, referidosQuePagaron: 0, premioReferidoEntregado: false
+    password: await bcrypt.hash(password, 10), cuenta_activa: 1,
+    fecha_vencimiento: fechaVenc, codigoReferido: miCodigo, referidoPor
   });
   await u.save();
-  if (!yaTuvo) {
-    try { await TrialUsado.create({ emailLimpio, fingerprint, userId: u._id.toString() }); } catch(e){}
-  }
-  return { 
+
+  await TrialUsado.updateOne(
+    { fingerprint },
+    { $setOnInsert: { emailLimpio, fingerprint, userId: u._id.toString(), fecha: new Date() } },
+    { upsert: true }
+  ).catch(()=>{});
+
+  return {
     id: u._id, nombre: u.nombre, email: u.email, fecha_vencimiento: u.fecha_vencimiento,
-    codigoReferido: u.codigoReferido, descuentoReferido: 0, referidosQuePagaron: 0, referidoPor: u.referidoPor,
-    trialGratis: !yaTuvo
+    codigoReferido: u.codigoReferido, descuentoReferido: 0, referidosQuePagaron: 0,
+    referidoPor: u.referidoPor, trialGratis: !yaTuvo
   };
 }
 async function loginUsuario(email, password) {
   const emailLimpio = normalizarEmail(email);
-  const user = await User.findOne({ $or: [{ email }, { email: emailLimpio }, { emailLimpio }] });
-  if (!user) throw new Error('Email o contraseña incorrectos');
+  const user = await User.findOne({ $or: [{ email: emailLimpio }, { emailLimpio }] });
+  if (!user || !user.password) throw new Error('Email o contraseña incorrectos');
   if (user.cuenta_activa === 0) throw new Error('Tu cuenta fue cancelada. Contactá soporte.');
-  const ok = await bcrypt.compare(password, user.password);
-  if (!ok) throw new Error('Email o contraseña incorrectos');
+  if (!await bcrypt.compare(password, user.password)) throw new Error('Email o contraseña incorrectos');
   if (!user.emailLimpio) { user.emailLimpio = emailLimpio; user.email = emailLimpio; await user.save().catch(()=>{}); }
   await asegurarCodigoReferido(user);
-  return { 
+  return {
     id: user._id, nombre: user.nombre, email: user.email, fecha_vencimiento: user.fecha_vencimiento,
     codigoReferido: user.codigoReferido, descuentoReferido: user.descuentoReferido || 0,
     referidosQuePagaron: user.referidosQuePagaron || 0, referidoPor: user.referidoPor || null
@@ -143,27 +132,25 @@ async function loginUsuario(email, password) {
 async function actualizarVencimiento(userId, diasExtra) {
   const user = await User.findById(userId);
   if (!user) throw new Error('Usuario no encontrado');
-  let nuevaFecha = user.fecha_vencimiento && user.fecha_vencimiento > new Date() ? new Date(user.fecha_vencimiento) : new Date();
+  const nuevaFecha = user.fecha_vencimiento && user.fecha_vencimiento > new Date() ? new Date(user.fecha_vencimiento) : new Date();
   nuevaFecha.setDate(nuevaFecha.getDate() + diasExtra);
   user.fecha_vencimiento = nuevaFecha;
   user.cuenta_activa = 1;
   await user.save();
   return { fecha_vencimiento: user.fecha_vencimiento };
 }
-async function buscarUsuarioPorEmail(email) { 
+async function buscarUsuarioPorEmail(email) {
   const emailLimpio = normalizarEmail(email);
-  return await User.findOne({ $or: [{ email }, { email: emailLimpio }, { emailLimpio }] }); 
+  return await User.findOne({ $or: [{ email: emailLimpio }, { emailLimpio }] });
 }
 async function buscarUsuarioPorCodigoReferido(codigo) {
   if (!codigo) return null;
   const user = await User.findOne({ codigoReferido: String(codigo).trim().toUpperCase() });
-  if (!user) return null;
-  return { id: user._id, nombre: user.nombre, email: user.email, codigoReferido: user.codigoReferido, descuentoReferido: user.descuentoReferido || 0 };
+  return user ? { id: user._id, nombre: user.nombre, email: user.email, codigoReferido: user.codigoReferido, descuentoReferido: user.descuentoReferido || 0 } : null;
 }
 async function obtenerReferidoPor(userId) {
   const user = await User.findById(userId);
-  if (!user) return null;
-  return user.referidoPor || null;
+  return user ? user.referidoPor || null : null;
 }
 async function contarReferidosTotales() {
   return await User.countDocuments({ premioReferidoEntregado: true });
@@ -184,22 +171,16 @@ async function sumarDescuentoReferido(invitadorId, porcentaje, tope, pagadorId) 
   const invitador = await User.findById(invitadorId);
   if (!invitador) throw new Error('Invitador no encontrado');
   const pagador = pagadorId ? await User.findById(pagadorId) : null;
-  if (pagador && pagador.premioReferidoEntregado) {
-    return { ok: false, motivo: 'ya premiado', descuentoReferido: invitador.descuentoReferido || 0 };
-  }
+  if (pagador?.premioReferidoEntregado) return { ok: false, motivo: 'ya premiado', descuentoReferido: invitador.descuentoReferido || 0 };
   const actual = invitador.descuentoReferido || 0;
   const nuevo = Math.min(tope, actual + (porcentaje || 5));
-  const realmenteSumado = nuevo - actual;
-  if (realmenteSumado > 0) {
+  if (nuevo > actual) {
     invitador.descuentoReferido = nuevo;
     invitador.referidosQuePagaron = (invitador.referidosQuePagaron || 0) + 1;
     await invitador.save();
   }
-  if (pagador) {
-    pagador.premioReferidoEntregado = true;
-    await pagador.save();
-  }
-  return { ok: true, descuentoReferido: nuevo, sumado: realmenteSumado, referidosQuePagaron: invitador.referidosQuePagaron };
+  if (pagador) { pagador.premioReferidoEntregado = true; await pagador.save(); }
+  return { ok: true, descuentoReferido: nuevo, sumado: nuevo - actual, referidosQuePagaron: invitador.referidosQuePagaron };
 }
 async function actualizarContrasena(email, nuevaPassword) {
   const user = await buscarUsuarioPorEmail(email);
@@ -221,8 +202,8 @@ async function borrarDestino(id, userId) { await Destino.deleteOne({ _id: id, us
 async function borrarDestinosDeUsuario(userId) { await Destino.deleteMany({ userId: userId.toString() }); }
 
 module.exports = {
-  registrarUsuario, loginUsuario, buscarUsuarioPorEmail, actualizarContrasena, 
-  cancelarSuscripcionUsuario, obtenerDestinosDeUsuario, agregarDestino, 
+  registrarUsuario, loginUsuario, buscarUsuarioPorEmail, actualizarContrasena,
+  cancelarSuscripcionUsuario, obtenerDestinosDeUsuario, agregarDestino,
   borrarDestino, borrarDestinosDeUsuario, actualizarVencimiento,
   buscarUsuarioPorCodigoReferido, obtenerReferidoPor, contarReferidosTotales,
   sumarDescuentoReferido, obtenerDatosReferido, normalizarEmail, yaUsoTrialAntes
