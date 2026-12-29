@@ -6,11 +6,11 @@ const path = require('path');
 const mongoose = require('mongoose');
 const crypto = require('crypto');
 const { Resend } = require('resend');
-const { MercadoPagoConfig, Preference } = require('mercadopago');
+const { MercadoPagoConfig, Preference, Payment } = require('mercadopago');
 
-const { 
-  registrarUsuario, loginUsuario, obtenerDestinosDeUsuario, agregarDestino, 
-  borrarDestino, borrarDestinosDeUsuario, actualizarContrasena, 
+const {
+  registrarUsuario, loginUsuario, obtenerDestinosDeUsuario, agregarDestino,
+  borrarDestino, borrarDestinosDeUsuario, actualizarContrasena,
   buscarUsuarioPorEmail, cancelarSuscripcionUsuario, actualizarVencimiento,
   buscarUsuarioPorCodigoReferido, obtenerReferidoPor, contarReferidosTotales,
   sumarDescuentoReferido, obtenerDatosReferido
@@ -18,6 +18,7 @@ const {
 
 const app = express();
 const PORT = process.env.PORT || 3000;
+app.set('trust proxy', 1);
 
 const mpClient = new MercadoPagoConfig({ accessToken: process.env.MP_ACCESS_TOKEN });
 const resend = new Resend(process.env.RESEND_API_KEY);
@@ -27,70 +28,61 @@ mongoose.connect(process.env.MONGODB_URI)
   .then(() => console.log('✅ Conectado a MongoDB Atlas'))
   .catch(err => console.error('❌ Error MongoDB:', err));
 
-app.use(cors({ 
-  origin: ['http://127.0.0.1:5500', 'http://localhost:5500', 'http://localhost:3000', 'https://rutaflex-app.onrender.com'], 
-  credentials: true 
+app.use(cors({
+  origin: ['http://127.0.0.1:5500','http://localhost:5500','http://localhost:3000','https://rutaflex-app.onrender.com'],
+  credentials: true
 }));
 app.use(express.json());
 
-app.get('/manifest.json', (req, res) => {
-  res.setHeader('Content-Type', 'application/manifest+json');
-  res.setHeader('Cache-Control', 'no-cache');
-  res.sendFile(path.join(__dirname, 'public', 'manifest.json'));
+app.get('/manifest.json', (req,res)=>{
+  res.setHeader('Content-Type','application/manifest+json');
+  res.setHeader('Cache-Control','no-cache');
+  res.sendFile(path.join(__dirname,'public','manifest.json'));
 });
-app.get('/service-worker.js', (req, res) => {
-  res.setHeader('Content-Type', 'application/javascript');
-  res.setHeader('Cache-Control', 'no-cache');
-  res.setHeader('Service-Worker-Allowed', '/');
-  res.sendFile(path.join(__dirname, 'public', 'service-worker.js'));
+app.get('/service-worker.js', (req,res)=>{
+  res.setHeader('Content-Type','application/javascript');
+  res.setHeader('Cache-Control','no-cache');
+  res.setHeader('Service-Worker-Allowed','/');
+  res.sendFile(path.join(__dirname,'public','service-worker.js'));
 });
-app.get('/sw.js', (req, res) => {
-  res.redirect('/service-worker.js');
-});
+app.get('/sw.js', (req,res)=>res.redirect('/service-worker.js'));
 
-app.use(express.static(path.join(__dirname)));
-app.use(express.static(path.join(__dirname, 'public')));
+// Solo archivos públicos. Nunca backend.js, database.js ni .env
+app.get('/app.js', (req,res)=>res.sendFile(path.join(__dirname,'app.js')));
+app.get('/style.css', (req,res)=>res.sendFile(path.join(__dirname,'style.css')));
+app.use(express.static(path.join(__dirname,'public')));
 
-app.get('/favicon.ico', (req, res) => {
-  res.sendFile(path.join(__dirname, 'public', 'favicon.ico'), (err) => {
-    if (err) res.sendFile(path.join(__dirname, 'public', 'android-chrome-192x192.png'));
-  });
-});
-
-app.use(session({ 
-  secret: process.env.SESSION_SECRET || 'rutaflex_secret_super_seguro_2026', 
-  resave: false, 
-  saveUninitialized: false, 
-  cookie: { maxAge: 7 * 24 * 60 * 60 * 1000, sameSite: 'lax', secure: false } 
+app.use(session({
+  secret: process.env.SESSION_SECRET || 'rutaflex_secret_super_seguro_2026',
+  resave: false,
+  saveUninitialized: false,
+  cookie: {
+    maxAge: 7*24*60*60*1000,
+    sameSite: 'lax',
+    secure: process.env.NODE_ENV === 'production'
+  }
 }));
 
-function usuarioLogueado(req, res, next) {
-  if (req.session && req.session.userId) return next();
-  res.status(401).json({ error: 'Debes iniciar sesión' });
+function usuarioLogueado(req,res,next){
+  if(req.session?.userId) return next();
+  res.status(401).json({ error:'Debes iniciar sesión' });
 }
-
-function suscripcionVigente(req, res, next) {
+function suscripcionVigente(req,res,next){
   const user = req.session.user;
-  if (!user || !user.fecha_vencimiento || new Date(user.fecha_vencimiento) < new Date()) {
-    return res.status(403).json({ error: 'Suscripción vencida. Renová tu plan.', vencido: true });
+  if(!user?.fecha_vencimiento || new Date(user.fecha_vencimiento) < new Date()){
+    return res.status(403).json({ error:'Suscripción vencida. Renová tu plan.', vencido:true });
   }
   next();
 }
-
-// ============================================================
-// ANTI-TRAMPA TRIAL
-// ============================================================
 function normalizarEmailBackend(email){
   let e = String(email||'').trim().toLowerCase();
   const partes = e.split('@');
   if(partes.length !== 2) return e;
-  let [usuario, dominio] = partes;
+  let [usuario,dominio] = partes;
   if(dominio === 'gmail.com' || dominio === 'googlemail.com'){
     dominio = 'gmail.com';
     usuario = usuario.split('+')[0].replace(/\./g,'');
-  } else {
-    usuario = usuario.split('+')[0];
-  }
+  } else usuario = usuario.split('+')[0];
   return `${usuario}@${dominio}`;
 }
 
@@ -98,352 +90,266 @@ const TOPE_DESCUENTO_REFERIDO = 30;
 const TOPE_REFERIDOS_SISTEMA = 500;
 const PORCENTAJE_POR_REFERIDO = 5;
 
-async function aplicarRecompensaReferido(userIdPagador) {
-  try {
-    if (!userIdPagador) return { ok: false };
+async function aplicarRecompensaReferido(userIdPagador){
+  try{
+    if(!userIdPagador) return { ok:false };
     const referidoPor = await obtenerReferidoPor(userIdPagador);
-    if (!referidoPor) return { ok: false, motivo: 'sin referidor' };
-    const yaPremiado = await obtenerDatosReferido(userIdPagador).then(d => d && d.premioReferidoEntregado).catch(()=>false);
-    if (yaPremiado) return { ok: false, motivo: 'ya premiado' };
-    const totalSistema = await contarReferidosTotales();
-    if (totalSistema >= TOPE_REFERIDOS_SISTEMA) {
-      console.log('⛔ Referidos: tope 500 alcanzado, no se suma más');
-      return { ok: false, motivo: 'tope 500' };
-    }
+    if(!referidoPor) return { ok:false };
+    const datos = await obtenerDatosReferido(userIdPagador).catch(()=>null);
+    if(datos?.premioReferidoEntregado) return { ok:false };
+    if(await contarReferidosTotales() >= TOPE_REFERIDOS_SISTEMA) return { ok:false };
     const invitador = await buscarUsuarioPorCodigoReferido(referidoPor);
-    if (!invitador) return { ok: false, motivo: 'invitador no existe' };
-    if (String(invitador.id || invitador._id) === String(userIdPagador)) return { ok: false, motivo: 'auto-referido' };
-    const resultado = await sumarDescuentoReferido(invitador.id || invitador._id, PORCENTAJE_POR_REFERIDO, TOPE_DESCUENTO_REFERIDO, userIdPagador);
-    console.log(`🎁 Referido: ${invitador.email} +${PORCENTAJE_POR_REFERIDO}% por ${userIdPagador} - Total ahora: ${resultado?.descuentoReferido}%`);
-    return { ok: true, ...resultado };
-  } catch(e) {
-    console.error('❌ Error recompensa referido:', e.message);
-    return { ok: false, error: e.message };
-  }
+    if(!invitador || String(invitador.id) === String(userIdPagador)) return { ok:false };
+    return { ok:true, ...(await sumarDescuentoReferido(invitador.id, PORCENTAJE_POR_REFERIDO, TOPE_DESCUENTO_REFERIDO, userIdPagador)) };
+  }catch(e){ console.error('Error referido:',e.message); return { ok:false }; }
 }
 
-function normalizarDireccionBackend(d) {
-  let s = (d||'').toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g,"").replace(/[.,#\-]/g," ").replace(/\s+/g," ").trim();
-  s = s.replace(/^(palermo|belgrano|nunez|caballito|recoleta|la boca|centro|san telmo|villa crespo|almagro|flores|barracas|san nicolas|retiro)\s+/g, "");
-  s = s.replace(/\s+av$/,"").replace(/\s+avenida$/,"");
-  s = s.replace(/\b(av|avenida|avda)\b/g,"av").replace(/\b(calle)\b/g,"").replace(/\s+/g," ").trim();
-  s = s.replace(/\b(arribenos|arribennos)\b/g,"");
-  return s.replace(/\s+/g," ").trim();
+function normalizarDireccionBackend(d){
+  let s=(d||'').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g,'').replace(/[.,#\-]/g,' ').replace(/\s+/g,' ').trim();
+  s=s.replace(/^(palermo|belgrano|nunez|caballito|recoleta|la boca|centro|san telmo|villa crespo|almagro|flores|barracas|san nicolas|retiro)\s+/,'');
+  s=s.replace(/\s+(av|avenida)$/,'').replace(/\b(av|avenida|avda)\b/g,'av').replace(/\bcalle\b/g,'');
+  return s.replace(/\s+/g,' ').trim();
 }
 function claveDuplicadoBackend(d){
-  const n = normalizarDireccionBackend(d);
-  const m = n.match(/([a-z\s]+?)\s+(\d{1,5})/);
-  if(m) return m[1].trim().replace(/\s+/g," ") + " " + m[2];
-  return n;
+  const n=normalizarDireccionBackend(d);
+  const m=n.match(/([a-z\s]+?)\s+(\d{1,5})/);
+  return m ? m[1].trim()+' '+m[2] : n;
+}
+function corregirDireccionBackend(dir){
+  let d=(dir||'').trim();
+  d=d.replace(/^(Palermo|Belgrano|Núñez|Nunez|La Boca|Centro|Recoleta|Caballito)\s+(?=(Av\.?|Avenida|Calle)?\s*[A-Za-zÁÉÍÓÚÑ])/i,'');
+  d=d.replace(/\s+(Av|Av\.|Avenida)$/i,'').replace(/\s{2,}/g,' ').replace(/,\s*,/g,',').trim();
+  return d;
 }
 function limpiarListaBackend(lista){
-  const vistos = new Set(); const out = [];
+  const vistos=new Set(),out=[];
   (lista||[]).forEach(raw=>{
-    const dir = typeof raw === 'string' ? raw.trim() : (raw.direccion || raw.texto || '').trim();
-    if(!dir || dir.length < 4) return;
-    const k = claveDuplicadoBackend(dir);
+    const dir=corregirDireccionBackend(typeof raw==='string'?raw:(raw.direccion||raw.texto||''));
+    if(dir.length<4) return;
+    const k=claveDuplicadoBackend(dir);
     if(!vistos.has(k)){ vistos.add(k); out.push(dir); }
   });
   return out;
 }
-function corregirDireccionBackend(dir){
-  let d = (dir||'').trim();
-  d = d.replace(/^(Palermo|Belgrano|Núñez|Nunez|La Boca|Centro|Recoleta|Caballito)\s+/i,'').replace(/\s+(Av|Av\.|Avenida)\s*$/i,'').trim();
-  d = d.replace(/Arribenos|Arribennos/gi,'').replace(/\s{2,}/g,' ').replace(/,\s*,/g,',').trim();
-  return d;
-}
 
-const erroresRecibidos = [];
-const ultimoAvisoEnviado = {};
-const ADMIN_EMAIL = process.env.ADMIN_EMAIL || 'rutaflex.soporte@gmail.com';
-const ADMIN_WHATSAPP = '5491123793596';
+const erroresRecibidos=[];
+const ultimoAvisoEnviado={};
+const ADMIN_EMAIL=process.env.ADMIN_EMAIL||'rutaflex.soporte@gmail.com';
 
-function esErrorDeUsuarioBackend(detalle = '') {
-  const d = String(detalle || '').toLowerCase();
-  const ignorar = ['no se encontró','no se encontro','revisá número','revisa numero','duplicada','duplicado','sin ubicación','sin ubicacion','ingresá al menos','pegá algún texto','pega algun texto','imagen sin texto','pdf sin texto','no se detectaron direcciones','no hay direcciones','no hay rutas recientes','sin rutas recientes','no se pudo abrir la cámara','no se pudo obtener dirección','error de conexión','plan vencido','email o contraseña'];
-  return ignorar.some(p => d.includes(p));
-}
-
-async function avisarAdminCritico({ tipo, detalle, cantidad, usuarios }) {
-  const texto = `🚨 ALERTA RutaFlex - ERROR CRITICO\n\nTipo: ${tipo}\nDetalle: ${detalle}\nUsuarios afectados: ${cantidad} (en 10 min)\nUsuarios: ${usuarios.slice(0,5).join(', ')}\nFecha: ${new Date().toLocaleString('es-AR')}\n\nRevisar backend.js / Nominatim / Maps.`;
-  console.log('🚨 [NIVEL 1 PRO] ' + texto);
-  try {
-    if (process.env.RESEND_API_KEY) {
-      await resend.emails.send({
-        from: 'RUTAFLEX ALERTA <onboarding@resend.dev>',
-        to: ADMIN_EMAIL,
-        subject: `🚨 RutaFlex: ${tipo} - ${cantidad} usuarios afectados`,
-        html: `<div style="font-family:sans-serif; padding:20px; background:#0A1220; color:white; border-radius:12px;"><h2 style="color:#ff4444;">🚨 ALERTA RutaFlex</h2><p><b>Tipo:</b> ${tipo}</p><p><b>Detalle:</b> ${detalle}</p><p><b>Usuarios afectados:</b> ${cantidad} en 10 min</p><p><b>Usuarios:</b> ${usuarios.join(', ')}</p><p><b>Fecha:</b> ${new Date().toLocaleString('es-AR')}</p><p style="color:#00E5FF;">Revisar: Nominatim / Google Maps / /api/destinos / Optimizador</p></div>`
-      });
-      console.log('✅ [NIVEL 1 PRO] Mail de alerta enviado a', ADMIN_EMAIL);
+app.post('/api/report-error',(req,res)=>{
+  const {tipo,detalle,cantidad,usuarios}=req.body||{};
+  if(!tipo||!detalle) return res.json({ok:true});
+  const ahora=Date.now();
+  erroresRecibidos.push({tipo,detalle:String(detalle).slice(0,300),usuarios:usuarios||[],fecha:ahora,cantidad:cantidad||1});
+  while(erroresRecibidos.length>200) erroresRecibidos.shift();
+  const recientes=erroresRecibidos.filter(e=>e.tipo===tipo&&ahora-e.fecha<600000);
+  const total=recientes.reduce((a,e)=>a+(e.cantidad||1),0);
+  if(total>=3&&(!ultimoAvisoEnviado[tipo]||ahora-ultimoAvisoEnviado[tipo]>900000)){
+    ultimoAvisoEnviado[tipo]=ahora;
+    console.log(`🚨 RutaFlex ${tipo}: ${detalle} (${total} reportes)`);
+    if(process.env.RESEND_API_KEY){
+      resend.emails.send({
+        from:'RUTAFLEX ALERTA <onboarding@resend.dev>',
+        to:ADMIN_EMAIL,
+        subject:`🚨 RutaFlex: ${tipo}`,
+        html:`<p><b>${tipo}</b></p><p>${detalle}</p><p>${total} reportes</p>`
+      }).catch(()=>{});
     }
-  } catch(e) { console.error('❌ [NIVEL 1 PRO] No se pudo enviar mail:', e.message); }
-  try {
-    if (process.env.WHATSAPP_TOKEN && process.env.WHATSAPP_PHONE_ID) {
-      await fetch(`https://graph.facebook.com/v18.0/${process.env.WHATSAPP_PHONE_ID}/messages`, {
-        method: 'POST',
-        headers: { 'Authorization': `Bearer ${process.env.WHATSAPP_TOKEN}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ messaging_product: 'whatsapp', to: ADMIN_WHATSAPP, type: 'text', text: { body: texto } })
-      });
-      console.log('✅ [NIVEL 1 PRO] WhatsApp enviado');
-    }
-  } catch(e) { console.error('❌ [NIVEL 1 PRO] No se pudo enviar WhatsApp:', e.message); }
-}
-
-app.post('/api/report-error', (req, res) => {
-  try {
-    const { tipo, detalle, cantidad, usuarios } = req.body || {};
-    if (!tipo || !detalle) return res.json({ ok: true, ignorado: true });
-    if (esErrorDeUsuarioBackend(detalle)) return res.json({ ok: true, ignorado: true, motivo: 'error de usuario' });
-    const ahora = Date.now();
-    erroresRecibidos.push({ tipo, detalle: String(detalle).slice(0,300), usuario: (usuarios && usuarios[0]) || 'anonimo', usuarios: usuarios || [], fecha: ahora, cantidad: cantidad || 1 });
-    while (erroresRecibidos.length > 200) erroresRecibidos.shift();
-    const recientes = erroresRecibidos.filter(e => e.tipo === tipo && ahora - e.fecha < 10*60*1000);
-    const usuariosUnicos = [...new Set(recentes.flatMap(e => e.usuarios || [e.usuario]))];
-    const totalReportes = recientes.reduce((acc, e) => acc + (e.cantidad || 1), 0);
-    if (totalReportes >= 3) {
-      if (ultimoAvisoEnviado[tipo] && ahora - ultimoAvisoEnviado[tipo] < 15*60*1000) {
-        return res.json({ ok: true, ya_avisado: true });
-      }
-      ultimoAvisoEnviado[tipo] = ahora;
-      avisarAdminCritico({ tipo, detalle, cantidad: totalReportes, usuarios: usuariosUnicos });
-      for (let i = erroresRecibidos.length - 1; i >= 0; i--) {
-        if (erroresRecibidos[i].tipo === tipo) erroresRecibidos.splice(i, 1);
-      }
-      return res.json({ ok: true, alerta_enviada: true });
-    }
-    return res.json({ ok: true, guardado: true, recientes: totalReportes });
-  } catch(e) {
-    console.error('Error en /api/report-error:', e.message);
-    return res.json({ ok: true });
   }
+  res.json({ok:true});
+});
+app.get('/api/errores',(req,res)=>{
+  if(!process.env.ADMIN_KEY || req.query.key!==process.env.ADMIN_KEY) return res.status(401).json({error:'No autorizado'});
+  res.json({ok:true,total:erroresRecibidos.length,errores:erroresRecibidos.slice(-50)});
 });
 
-app.get('/api/errores', (req, res) => {
-  if (req.query.key !== 'rutaflex2026') return res.status(401).json({ error: 'No autorizado' });
-  res.json({ ok: true, total: erroresRecibidos.length, errores: erroresRecibidos.slice(-50), ultimoAviso: ultimoAvisoEnviado });
+app.post('/api/crear-preferencia-pago',usuarioLogueado,async(req,res)=>{
+  try{
+    const mensual=req.body.plan==='mensual';
+    let precio=mensual?14990:4990;
+    let titulo=mensual?'RUTAFLEX - Plan Mensual':'RUTAFLEX - Plan Semanal';
+    const datos=await obtenerDatosReferido(req.session.userId).catch(()=>null);
+    const descuento=Math.min(datos?.descuentoReferido||0,30);
+    if(descuento>0){ precio=Math.round(precio*(1-descuento/100)); titulo+=` (-${descuento}% referidos)`; }
+    const result=await new Preference(mpClient).create({body:{
+      items:[{id:`rutaflex_${req.body.plan}_${req.session.userId}`,title:titulo,quantity:1,currency_id:'ARS',unit_price:precio}],
+      payer:{email:req.session.user.email,name:req.session.nombre},
+      back_urls:{success:'https://rutaflex-app.onrender.com/',failure:'https://rutaflex-app.onrender.com/',pending:'https://rutaflex-app.onrender.com/'},
+      auto_return:'approved',
+      notification_url:'https://rutaflex-app.onrender.com/api/webhook-mp',
+      external_reference:String(req.session.userId)
+    }});
+    res.json({ok:true,init_point:result.init_point,descuentoAplicado:descuento,precioFinal:precio});
+  }catch(e){ console.error(e); res.status(500).json({error:'Error al generar link de pago'}); }
 });
-
-app.post('/api/crear-preferencia-pago', usuarioLogueado, async (req, res) => {
-  try {
-    const { plan } = req.body;
-    let precio, titulo, diasExtra;
-    if (plan === 'mensual') { precio = 14990; titulo = 'RUTAFLEX - Plan Mensual'; diasExtra = 30; } 
-    else { precio = 4990; titulo = 'RUTAFLEX - Plan Semanal'; diasExtra = 7; }
-    const datosRef = await obtenerDatosReferido(req.session.userId).catch(()=>null);
-    const descuento = Math.min(datosRef?.descuentoReferido || 0, 30);
-    if (descuento > 0) {
-      precio = Math.round(precio * (1 - descuento / 100));
-      titulo += ` (-${descuento}% referidos)`;
+app.post('/api/verificar-pago-directo',usuarioLogueado,async(req,res)=>{
+  try{
+    const userId=String(req.session.userId);
+    const payments=await new Payment(mpClient).search({options:{external_reference:userId,sort:'date_created',criteria:'desc',limit:5}});
+    const pago=(payments.results||[]).find(p=>p.status==='approved');
+    if(!pago) return res.json({ok:false,activado:false});
+    const dias=(pago.additional_info?.items?.[0]?.title||'').includes('Mensual')?30:7;
+    const r=await actualizarVencimiento(userId,dias);
+    await aplicarRecompensaReferido(userId);
+    req.session.user.fecha_vencimiento=r.fecha_vencimiento;
+    res.json({ok:true,activado:true,dias});
+  }catch(e){ res.status(500).json({ok:false,activado:false,error:e.message}); }
+});
+app.post('/api/webhook-mp',async(req,res)=>{
+  try{
+    const {type,data}=req.body||{};
+    if((type==='payment'||type==='pay')&&data?.id){
+      const pago=await new Payment(mpClient).get({id:data.id});
+      if(pago.status==='approved'&&pago.external_reference){
+        const dias=(pago.additional_info?.items?.[0]?.title||'').includes('Mensual')?30:7;
+        await actualizarVencimiento(pago.external_reference,dias);
+        await aplicarRecompensaReferido(pago.external_reference);
+      }
     }
-    const preference = new Preference(mpClient);
-    const result = await preference.create({
-      body: {
-        items: [{ id: `rutaflex_${plan}_${req.session.userId}`, title: titulo, quantity: 1, currency_id: 'ARS', unit_price: precio }],
-        payer: { email: req.session.user.email, name: req.session.nombre },
-        back_urls: { success: 'https://rutaflex-app.onrender.com/', failure: 'https://rutaflex-app.onrender.com/', pending: 'https://rutaflex-app.onrender.com/' },
-        auto_return: 'approved',
-        notification_url: 'https://rutaflex-app.onrender.com/api/webhook-mp',
-        external_reference: req.session.userId.toString()
-      }
-    });
-    res.json({ ok: true, init_point: result.init_point, descuentoAplicado: descuento, precioFinal: precio });
-  } catch (err) { res.status(500).json({ error: 'Error al generar link de pago' }); }
-});
-
-app.post('/api/verificar-pago-directo', usuarioLogueado, async (req, res) => {
-  try {
-    const userId = req.session.userId.toString();
-    const payments = await mpClient.payment.search({ options: { external_reference: userId, sort: 'date_created', criteria: 'desc', limit: 5 } });
-    if (payments.results && payments.results.length > 0) {
-      const pagoAprobado = payments.results.find(p => p.status === 'approved');
-      if (pagoAprobado) {
-        const itemTitle = pagoAprobado.additional_info?.items?.[0]?.title || '';
-        const diasExtra = itemTitle.includes('Mensual') ? 30 : 7;
-        await actualizarVencimiento(userId, diasExtra);
-        await aplicarRecompensaReferido(userId);
-        req.session.user.fecha_vencimiento = new Date(Date.now() + diasExtra * 24 * 60 * 60 * 1000);
-        return res.json({ ok: true, activado: true, dias: diasExtra });
-      }
-    }
-    res.json({ ok: false, activado: false });
-  } catch (err) { res.status(500).json({ ok: false, activado: false, error: err.message }); }
-});
-
-app.post('/api/webhook-mp', async (req, res) => {
-  const { type, data } = req.body;
-  if (type === 'payment' || type === 'pay') {
-    try {
-      const mpPayment = await mpClient.payment.get({ id: data.id });
-      if (mpPayment.status === 'approved' && mpPayment.external_reference) {
-        const itemTitle = mpPayment.additional_info?.items?.[0]?.title || '';
-        await actualizarVencimiento(mpPayment.external_reference, itemTitle.includes('Mensual') ? 30 : 7);
-        await aplicarRecompensaReferido(mpPayment.external_reference);
-      }
-    } catch (err) { console.error('❌ ERROR EN WEBHOOK:', err.message); }
-  }
+  }catch(e){ console.error('Webhook MP:',e.message); }
   res.status(200).send('OK');
 });
 
-app.post('/api/enviar-codigo-recuperacion', async (req, res) => {
-  try {
-    const { email } = req.body;
-    if (!email) return res.status(400).json({ error: 'Ingresá tu email' });
-    const usuario = await buscarUsuarioPorEmail(email);
-    if (!usuario) return res.status(404).json({ error: 'No existe cuenta con ese email' });
-    const codigo = Math.floor(100000 + Math.random() * 900000).toString();
-    codigosVerificacion.set(email, { codigo, expira: Date.now() + 10 * 60 * 1000 });
+app.post('/api/enviar-codigo-recuperacion',async(req,res)=>{
+  try{
+    const email=normalizarEmailBackend(req.body.email);
+    if(!email.includes('@')) return res.status(400).json({error:'Ingresá tu email'});
+    const usuario=await buscarUsuarioPorEmail(email);
+    if(!usuario) return res.status(404).json({error:'No existe cuenta con ese email'});
+    const codigo=Math.floor(100000+Math.random()*900000).toString();
+    codigosVerificacion.set(email,{codigo,expira:Date.now()+600000});
     await resend.emails.send({
-      from: 'RUTAFLEX <onboarding@resend.dev>',
-      to: email,
-      subject: '🔐 Tu código de recuperación',
-      html: `<div style="font-family:sans-serif; padding:20px;"><h2>RUTAFLEX</h2><p>Tu código es:</p><h1 style="color:#0A1220; letter-spacing:5px;">${codigo}</h1><p>Expira en 10 min.</p></div>`
+      from:'RUTAFLEX <onboarding@resend.dev>',to:email,
+      subject:'🔐 Tu código de recuperación',
+      html:`<div style="font-family:sans-serif;padding:20px"><h2>RUTAFLEX</h2><p>Tu código es:</p><h1>${codigo}</h1><p>Expira en 10 min.</p></div>`
     });
-    res.json({ ok: true, mensaje: 'Código enviado' });
-  } catch (err) { res.status(500).json({ error: 'Error del servidor' }); }
+    res.json({ok:true,mensaje:'Código enviado'});
+  }catch(e){ res.status(500).json({error:'Error del servidor'}); }
 });
-
-app.post('/api/verificar-codigo', (req, res) => {
-  const { email, codigo } = req.body;
-  const datos = codigosVerificacion.get(email);
-  if (!datos || datos.codigo !== codigo || Date.now() > datos.expira) {
-    codigosVerificacion.delete(email);
-    return res.status(400).json({ error: 'Código incorrecto o expirado' });
+app.post('/api/verificar-codigo',(req,res)=>{
+  const email=normalizarEmailBackend(req.body.email);
+  const datos=codigosVerificacion.get(email);
+  if(!datos||datos.codigo!==String(req.body.codigo)||Date.now()>datos.expira){
+    return res.status(400).json({error:'Código incorrecto o expirado'});
   }
   codigosVerificacion.delete(email);
-  res.json({ ok: true });
+  req.session.recuperacionEmail=email;
+  req.session.recuperacionExpira=Date.now()+600000;
+  res.json({ok:true});
 });
-
-app.post('/api/cambiar-contrasena-final', async (req, res) => {
-  const { email, nuevaPassword } = req.body;
-  if (!nuevaPassword || nuevaPassword.length < 8 || !/[A-Z]/.test(nuevaPassword) || !/[0-9]/.test(nuevaPassword) || !/[!@#$%^&*]/.test(nuevaPassword)) {
-    return res.status(400).json({ error: 'La contraseña no cumple los requisitos' });
+app.post('/api/cambiar-contrasena-final',async(req,res)=>{
+  const email=normalizarEmailBackend(req.body.email);
+  const nuevaPassword=req.body.nuevaPassword||'';
+  if(req.session.recuperacionEmail!==email||!req.session.recuperacionExpira||Date.now()>req.session.recuperacionExpira){
+    return res.status(403).json({error:'Primero validá el código que te enviamos'});
   }
-  await actualizarContrasena(email, nuevaPassword);
-  res.json({ ok: true, mensaje: 'Contraseña actualizada' });
-});
-
-// REGISTRO ANTI-TRAMPA - DEFINITIVO
-app.post('/api/registro', async (req, res) => {
-  try {
-    const { nombre, email, password, codigoReferido, fingerprint } = req.body;
-    if (!password || password.length < 8 || !/[A-Z]/.test(password) || !/[0-9]/.test(password) || !/[!@#$%^&*]/.test(password)) {
-      return res.status(400).json({ error: 'Contraseña insegura' });
-    }
-    if (!email || !email.includes('@')) {
-      return res.status(400).json({ error: 'Email inválido' });
-    }
-    const emailLimpio = normalizarEmailBackend(email);
-    const ip = req.headers['x-forwarded-for']?.split(',')[0] || req.ip || '';
-    const ua = req.headers['user-agent'] || '';
-    const fpFinal = fingerprint ? crypto.createHash('sha256').update(String(fingerprint)+'|'+ua+'|'+ip).digest('hex').slice(0,40) : null;
-
-    let codigoValido = null;
-    if (codigoReferido) {
-      const invitador = await buscarUsuarioPorCodigoReferido(String(codigoReferido).trim().toUpperCase()).catch(()=>null);
-      if (invitador) codigoValido = String(codigoReferido).trim().toUpperCase();
-    }
-
-    const usuario = await registrarUsuario(nombre, emailLimpio, password, codigoValido, { fingerprint: fpFinal });
-
-    req.session.userId = usuario.id; req.session.nombre = usuario.nombre; req.session.user = usuario;
-    res.json({ 
-      ok: true, 
-      usuario, 
-      trialGratis: usuario.trialGratis,
-      mensaje: usuario.trialGratis ? 'Cuenta creada con 7 días gratis' : 'Este dispositivo ya usó su prueba gratuita. Elegí un plan para seguir.'
-    });
-  } catch (err) { res.status(400).json({ error: err.message }); }
-});
-
-app.post('/api/login', async (req, res) => {
-  try {
-    const { email, password } = req.body;
-    const usuario = await loginUsuario(email, password);
-    req.session.userId = usuario.id; req.session.nombre = usuario.nombre; req.session.user = usuario;
-    res.json({ ok: true, usuario });
-  } catch (err) { res.status(401).json({ error: err.message }); }
-});
-
-app.get('/api/yo', async (req, res) => {
-  if (req.session && req.session.user) {
-    let datosRef = null;
-    try { datosRef = await obtenerDatosReferido(req.session.userId); } catch {}
-    const totalSistema = await contarReferidosTotales().catch(()=>0);
-    res.json({ 
-      ok: true, 
-      nombre: req.session.nombre, 
-      fecha_vencimiento: req.session.user.fecha_vencimiento,
-      codigoReferido: datosRef?.codigoReferido || req.session.user.codigoReferido || '',
-      descuentoReferido: datosRef?.descuentoReferido || 0,
-      referidosQuePagaron: datosRef?.referidosQuePagaron || 0,
-      referidosRestantes: Math.max(0, 500 - totalSistema),
-      referidosTotalesSistema: totalSistema
-    });
+  if(nuevaPassword.length<8||!/[A-Z]/.test(nuevaPassword)||!/[0-9]/.test(nuevaPassword)||!/[!@#$%^&*]/.test(nuevaPassword)){
+    return res.status(400).json({error:'La contraseña no cumple los requisitos'});
   }
-  else res.json({ ok: false });
+  await actualizarContrasena(email,nuevaPassword);
+  delete req.session.recuperacionEmail;
+  delete req.session.recuperacionExpira;
+  res.json({ok:true,mensaje:'Contraseña actualizada'});
 });
 
-app.post('/api/logout', (req, res) => { req.session.destroy(); res.json({ ok: true }); });
-app.post('/api/cancelar-suscripcion', usuarioLogueado, async (req, res) => {
-  try { await cancelarSuscripcionUsuario(req.session.userId); res.json({ ok: true }); } 
-  catch (err) { res.status(500).json({ error: 'Error al cancelar' }); }
+app.post('/api/registro',async(req,res)=>{
+  try{
+    const {nombre,email,password,codigoReferido,fingerprint}=req.body||{};
+    if(!nombre||!email?.includes('@')) return res.status(400).json({error:'Completá nombre y email'});
+    if(!password||password.length<8||!/[A-Z]/.test(password)||!/[0-9]/.test(password)||!/[!@#$%^&*]/.test(password)){
+      return res.status(400).json({error:'Contraseña insegura'});
+    }
+    if(!fingerprint) return res.status(400).json({error:'No pudimos identificar el dispositivo'});
+    const emailLimpio=normalizarEmailBackend(email);
+    // SIN IP y SIN user-agent: 1 dispositivo = 1 trial
+    const fpFinal=crypto.createHash('sha256').update(String(fingerprint)).digest('hex').slice(0,40);
+    let codigoValido=null;
+    if(codigoReferido){
+      const invitador=await buscarUsuarioPorCodigoReferido(String(codigoReferido).trim().toUpperCase()).catch(()=>null);
+      if(invitador) codigoValido=String(codigoReferido).trim().toUpperCase();
+    }
+    const usuario=await registrarUsuario(nombre,emailLimpio,password,codigoValido,{fingerprint:fpFinal});
+    req.session.userId=usuario.id;
+    req.session.nombre=usuario.nombre;
+    req.session.user=usuario;
+    res.json({
+      ok:true,usuario,trialGratis:usuario.trialGratis,
+      mensaje:usuario.trialGratis?'Cuenta creada con 7 días gratis':'Este dispositivo ya usó su prueba gratuita. Elegí un plan para seguir.'
+    });
+  }catch(err){ res.status(400).json({error:err.message}); }
 });
-app.post('/api/validar-promo', usuarioLogueado, (req, res) => {
-  if (req.body.codigo === 'RUTA94FLEX') return res.json({ valido: true, mensaje: '¡Código VIP aplicado!' });
-  res.status(400).json({ valido: false, mensaje: 'Código inválido.' });
+app.post('/api/login',async(req,res)=>{
+  try{
+    const usuario=await loginUsuario(normalizarEmailBackend(req.body.email),req.body.password);
+    req.session.userId=usuario.id;
+    req.session.nombre=usuario.nombre;
+    req.session.user=usuario;
+    res.json({ok:true,usuario});
+  }catch(err){ res.status(401).json({error:err.message}); }
+});
+app.get('/api/yo',async(req,res)=>{
+  if(!req.session?.user) return res.json({ok:false});
+  const datos=await obtenerDatosReferido(req.session.userId).catch(()=>null);
+  const total=await contarReferidosTotales().catch(()=>0);
+  res.json({
+    ok:true,nombre:req.session.nombre,
+    fecha_vencimiento:req.session.user.fecha_vencimiento,
+    codigoReferido:datos?.codigoReferido||'',
+    descuentoReferido:datos?.descuentoReferido||0,
+    referidosQuePagaron:datos?.referidosQuePagaron||0,
+    referidosRestantes:Math.max(0,500-total)
+  });
+});
+app.post('/api/logout',(req,res)=>{ req.session.destroy(()=>res.json({ok:true})); });
+app.post('/api/cancelar-suscripcion',usuarioLogueado,async(req,res)=>{
+  try{ await cancelarSuscripcionUsuario(req.session.userId); res.json({ok:true}); }
+  catch{ res.status(500).json({error:'Error al cancelar'}); }
+});
+app.post('/api/validar-promo',usuarioLogueado,(req,res)=>{
+  if(process.env.PROMO_CODE&&req.body.codigo===process.env.PROMO_CODE) return res.json({valido:true,mensaje:'¡Código aplicado!'});
+  res.status(400).json({valido:false,mensaje:'Código inválido.'});
 });
 
-app.post('/api/destinos', usuarioLogueado, suscripcionVigente, async (req, res) => {
-  try {
-    if (!req.body.direccion) return res.status(400).json({ error: 'Falta dirección' });
-    const dirLimpia = corregirDireccionBackend(req.body.direccion);
-    const existentes = await obtenerDestinosDeUsuario(req.session.userId);
-    const yaExiste = (existentes||[]).some(e => claveDuplicadoBackend(e.direccion || e.texto || '') === claveDuplicadoBackend(dirLimpia));
-    if (yaExiste) return res.json({ ok: true, duplicado: true, mensaje: 'Ya existe, no se duplicó' });
-    res.json(await agregarDestino(req.session.userId, dirLimpia));
-  } catch (err) { res.status(500).json({ error: 'Error al guardar' }); }
+app.post('/api/destinos',usuarioLogueado,suscripcionVigente,async(req,res)=>{
+  try{
+    if(!req.body.direccion) return res.status(400).json({error:'Falta dirección'});
+    const dir=corregirDireccionBackend(req.body.direccion);
+    const existentes=await obtenerDestinosDeUsuario(req.session.userId);
+    if((existentes||[]).some(e=>claveDuplicadoBackend(e.direccion)===claveDuplicadoBackend(dir))){
+      return res.json({ok:true,duplicado:true});
+    }
+    res.json(await agregarDestino(req.session.userId,dir));
+  }catch{ res.status(500).json({error:'Error al guardar'}); }
 });
-
-app.post('/api/destinos/reemplazar', usuarioLogueado, suscripcionVigente, async (req, res) => {
-  try {
-    const lista = req.body.direcciones || req.body.destinos || [];
-    if (!Array.isArray(lista) || lista.length === 0) return res.status(400).json({ error: 'Falta lista de direcciones' });
-    const limpias = limpiarListaBackend(lista.map(d => corregirDireccionBackend(typeof d === 'string' ? d : (d.direccion || d.texto || ''))));
+app.post('/api/destinos/reemplazar',usuarioLogueado,suscripcionVigente,async(req,res)=>{
+  try{
+    const lista=req.body.direcciones||req.body.destinos||[];
+    if(!Array.isArray(lista)||!lista.length) return res.status(400).json({error:'Falta lista de direcciones'});
+    const limpias=limpiarListaBackend(lista);
     await borrarDestinosDeUsuario(req.session.userId);
-    const guardadas = [];
-    for (const dir of limpias) {
-      try { const g = await agregarDestino(req.session.userId, dir); guardadas.push(g); } catch(e){}
-    }
-    res.json({ ok: true, cantidad: guardadas.length, direcciones: limpias });
-  } catch (err) { console.error('Error reemplazar destinos:', err); res.status(500).json({ error: 'Error al guardar ruta' }); }
+    for(const dir of limpias) await agregarDestino(req.session.userId,dir).catch(()=>{});
+    res.json({ok:true,cantidad:limpias.length,direcciones:limpias});
+  }catch(e){ console.error(e); res.status(500).json({error:'Error al guardar ruta'}); }
 });
-
-app.get('/api/destinos', usuarioLogueado, suscripcionVigente, async (req, res) => {
-  try { 
-    const lista = await obtenerDestinosDeUsuario(req.session.userId);
-    const vistos = new Set(); const sinDup = [];
+app.get('/api/destinos',usuarioLogueado,suscripcionVigente,async(req,res)=>{
+  try{
+    const lista=await obtenerDestinosDeUsuario(req.session.userId);
+    const vistos=new Set(),sinDup=[];
     (lista||[]).forEach(d=>{
-      const k = claveDuplicadoBackend(d.direccion || d.texto || '');
+      const k=claveDuplicadoBackend(d.direccion||'');
       if(!vistos.has(k)){ vistos.add(k); sinDup.push(d); }
     });
-    res.json(sinDup); 
-  } 
-  catch (err) { res.status(500).json({ error: 'Error al cargar' }); }
+    res.json(sinDup);
+  }catch{ res.status(500).json({error:'Error al cargar'}); }
+});
+app.delete('/api/destinos/:id',usuarioLogueado,suscripcionVigente,async(req,res)=>{
+  try{ await borrarDestino(req.params.id,req.session.userId); res.json({ok:true}); }
+  catch{ res.status(500).json({error:'Error al eliminar'}); }
+});
+app.delete('/api/destinos',usuarioLogueado,suscripcionVigente,async(req,res)=>{
+  try{ await borrarDestinosDeUsuario(req.session.userId); res.json({ok:true}); }
+  catch{ res.status(500).json({error:'Error al eliminar'}); }
 });
 
-app.delete('/api/destinos/:id', usuarioLogueado, suscripcionVigente, async (req, res) => {
-  try { await borrarDestino(req.params.id, req.session.userId); res.json({ ok: true }); } 
-  catch (err) { res.status(500).json({ error: 'Error al eliminar' }); }
-});
-
-app.delete('/api/destinos', usuarioLogueado, suscripcionVigente, async (req, res) => {
-  try { 
-    await borrarDestinosDeUsuario(req.session.userId); 
-    res.json({ ok: true, mensaje: 'Todas las direcciones fueron eliminadas' }); 
-  } catch (err) { res.status(500).json({ error: 'Error al eliminar' }); }
-});
-
-app.get('/', (req, res) => { res.sendFile(path.join(__dirname, 'index.html')); });
-
-app.listen(PORT, () => { console.log(`✅ Backend RUTAFLEX corriendo en puerto ${PORT}`); });
+app.get('/',(req,res)=>res.sendFile(path.join(__dirname,'index.html')));
+app.listen(PORT,()=>console.log(`✅ Backend RUTAFLEX corriendo en puerto ${PORT}`));
